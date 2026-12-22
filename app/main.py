@@ -6,6 +6,7 @@ import mlflow.pyfunc
 import numpy as np
 from fastapi import FastAPI, Request
 
+from app.monitoring import instrument
 from app.schemas import PredictionRequest, PredictionResponse
 from mlops.config import CLASS_NAMES, model_uri, tracking_uri
 
@@ -42,6 +43,7 @@ def create_app(model_loader=load_model) -> FastAPI:
             model_uri=request.app.state.uri,
         )
 
+    instrument(app)
     return app
 
 
