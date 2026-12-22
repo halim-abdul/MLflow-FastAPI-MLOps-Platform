@@ -1,0 +1,87 @@
+name: mlops-platform
+x-runtime: &runtime
+  build: .
+  environment:
+    MLFLOW_TRACKING_URI: http://mlflow:5000
+    MODEL_URI: ${MODEL_URI:-models:/iris-classifier@champion}
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-mlopsdemo}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-local-only}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "127.0.0.1:9001:9001"
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    environment:
+      MC_USER: ${MINIO_ROOT_USER:-mlopsdemo}
+      MC_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-local-only}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for i in $(seq 1 60); do
+          if mc alias set local http://minio:9000 "$$MC_USER" "$$MC_PASSWORD"; then
+            mc mb --ignore-existing local/mlflow
+            exit 0
+          fi
+          sleep 2
+        done
+        exit 1
+  mlflow:
+    <<: *runtime
+    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000", "--backend-store-uri", "sqlite:////state/mlflow.db", "--serve-artifacts", "--artifacts-destination", "s3://mlflow"]
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-mlopsdemo}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-change-me-local-only}
+      AWS_DEFAULT_REGION: us-east-1
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    volumes:
+      - tracking-data:/state
+    ports:
+      - "127.0.0.1:5000:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  trainer:
+    <<: *runtime
+    profiles: ["jobs"]
+    command: ["python", "-m", "mlops.train"]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+  api:
+    <<: *runtime
+    profiles: ["serving"]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  prometheus:
+    image: prom/prometheus:v3.3.1
+    profiles: ["serving"]
+    depends_on:
+      - api
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+volumes:
+  tracking-data:
+  minio-data:
